@@ -1,25 +1,35 @@
-"""Tests for expression evaluation, runtime operands, and short-circuiting."""
+"""Tests for ScopeIMP expressions, commands, and runtime validation."""
 
 import unittest
 
 from scopeimp.ast_nodes import (
     Add,
     And,
+    Assign,
+    Block,
     Boolean,
+    Command,
     Equal,
     Expression,
     GreaterThan,
+    If,
     LessThan,
+    Let,
     Multiply,
     Not,
     Number,
     Or,
+    Repeat,
+    Return,
+    Sequence,
+    Shadow,
     Skip,
     Subtract,
     Variable,
+    While,
 )
 from scopeimp.environment import Environment
-from scopeimp.interpreter import evaluate_expression
+from scopeimp.interpreter import evaluate_expression, execute_command
 
 
 class ExpressionEvaluationTests(unittest.TestCase):
@@ -228,6 +238,427 @@ class ExpressionEvaluationTests(unittest.TestCase):
             with self.subTest(expression=expression):
                 with self.assertRaisesRegex(TypeError, "Unsupported expression"):
                     evaluate_expression(expression, self.env)
+
+
+class CommandExecutionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.env = Environment()
+
+    def test_skip_does_nothing(self) -> None:
+        self.env.declare("x", 1)
+        self.assertIsNone(execute_command(Skip(), self.env))
+        self.assertEqual(self.env.lookup("x"), 1)
+
+    def test_let_evaluates_initializer_and_preserves_runtime_type(self) -> None:
+        self.env.declare("x", 3)
+        self.assertIsNone(
+            execute_command(Let("y", "nat", Add(Variable("x"), Number(2))), self.env)
+        )
+        self.assertEqual(self.env.lookup("y"), 5)
+        self.assertIs(type(self.env.lookup("y")), int)
+        execute_command(Let("flag", "bool", Not(Boolean(True))), self.env)
+        self.assertIs(self.env.lookup("flag"), False)
+
+    def test_let_rejects_existing_binding_in_current_or_enclosing_scope(self) -> None:
+        self.env.declare("x", 1)
+        for command in (Let("x", "nat", Number(2)), Block(Let("x", "nat", Number(2)))):
+            with self.subTest(command=command):
+                with self.assertRaisesRegex(ValueError, "already declared"):
+                    execute_command(command, self.env)
+                self.assertEqual(self.env.lookup("x"), 1)
+
+    def test_failed_initializer_does_not_create_a_binding(self) -> None:
+        with self.assertRaises(NameError):
+            execute_command(Let("x", "nat", Variable("missing")), self.env)
+        with self.assertRaises(NameError):
+            self.env.lookup("x")
+
+    def test_shadow_initializer_uses_enclosing_binding_and_assign_updates_shadow(self) -> None:
+        self.env.declare("x", 10)
+        self.env.declare("seen", 0)
+        command = Block(Sequence(
+            Shadow("x", "nat", Add(Variable("x"), Number(1))),
+            Sequence(
+                Assign("x", Add(Variable("x"), Number(1))),
+                Assign("seen", Variable("x")),
+            ),
+        ))
+        self.assertIsNone(execute_command(command, self.env))
+        self.assertEqual(self.env.lookup("seen"), 12)
+        self.assertEqual(self.env.lookup("x"), 10)
+
+    def test_shadow_rejects_missing_enclosing_binding(self) -> None:
+        with self.assertRaisesRegex(NameError, "no enclosing binding"):
+            execute_command(Block(Shadow("missing", "nat", Number(1))), self.env)
+        with self.assertRaises(NameError):
+            self.env.lookup("missing")
+
+    def test_shadow_rejects_a_second_binding_in_current_scope(self) -> None:
+        self.env.declare("x", 1)
+        command = Block(Sequence(
+            Shadow("x", "nat", Number(2)),
+            Shadow("x", "nat", Number(3)),
+        ))
+        with self.assertRaisesRegex(ValueError, "current scope"):
+            execute_command(command, self.env)
+        self.assertEqual(self.env.lookup("x"), 1)
+
+    def test_assign_evaluates_expression_and_updates_enclosing_binding(self) -> None:
+        self.env.declare("x", 3)
+        command = Block(Block(Assign("x", Multiply(Variable("x"), Number(2)))))
+        self.assertIsNone(execute_command(command, self.env))
+        self.assertEqual(self.env.lookup("x"), 6)
+        execute_command(Assign("x", Boolean(False)), self.env)
+        self.assertIs(self.env.lookup("x"), False)
+
+    def test_assign_rejects_undefined_variable(self) -> None:
+        with self.assertRaisesRegex(NameError, "Undefined variable.*missing"):
+            execute_command(Assign("missing", Number(1)), self.env)
+        with self.assertRaises(NameError):
+            self.env.lookup("missing")
+
+    def test_sequence_executes_commands_in_order(self) -> None:
+        command = Sequence(
+            Let("x", "nat", Number(1)),
+            Assign("x", Add(Variable("x"), Number(2))),
+        )
+        self.assertIsNone(execute_command(command, self.env))
+        self.assertEqual(self.env.lookup("x"), 3)
+
+    def test_sequence_stops_on_runtime_error(self) -> None:
+        command = Sequence(
+            Assign("missing", Number(1)),
+            Let("unreachable", "nat", Number(2)),
+        )
+        with self.assertRaises(NameError):
+            execute_command(command, self.env)
+        with self.assertRaises(NameError):
+            self.env.lookup("unreachable")
+
+    def test_block_removes_local_bindings(self) -> None:
+        command = Block(Let("local", "nat", Number(1)))
+        self.assertIsNone(execute_command(command, self.env))
+        with self.assertRaises(NameError):
+            self.env.lookup("local")
+        # Reusing the name confirms the old local binding was discarded.
+        execute_command(command, self.env)
+        with self.assertRaisesRegex(RuntimeError, "global scope"):
+            self.env.pop_scope()
+
+    def test_nested_blocks_restore_each_enclosing_binding(self) -> None:
+        self.env.declare("x", 1)
+        self.env.declare("inner", 0)
+        self.env.declare("outer", 0)
+        command = Block(Sequence(
+            Shadow("x", "nat", Number(2)),
+            Sequence(
+                Block(Sequence(
+                    Shadow("x", "nat", Number(3)),
+                    Assign("inner", Variable("x")),
+                )),
+                Assign("outer", Variable("x")),
+            ),
+        ))
+        execute_command(command, self.env)
+        self.assertEqual(self.env.lookup("inner"), 3)
+        self.assertEqual(self.env.lookup("outer"), 2)
+        self.assertEqual(self.env.lookup("x"), 1)
+
+    def test_nested_blocks_clean_up_after_exception_and_preserve_caller_scope(self) -> None:
+        self.env.push_scope()
+        self.env.declare("caller", 7)
+        command = Block(Sequence(
+            Let("local", "nat", Number(1)),
+            Block(Sequence(
+                Let("deeper", "bool", Boolean(True)),
+                Assign("missing", Number(0)),
+            )),
+        ))
+        with self.assertRaises(NameError):
+            execute_command(command, self.env)
+        for name in ("local", "deeper"):
+            with self.subTest(name=name):
+                with self.assertRaises(NameError):
+                    self.env.lookup(name)
+        self.assertEqual(self.env.lookup("caller"), 7)
+        self.env.pop_scope()
+        with self.assertRaises(RuntimeError):
+            self.env.pop_scope()
+
+    def test_if_executes_only_selected_branch(self) -> None:
+        self.env.declare("x", 0)
+        for condition in (True, False):
+            with self.subTest(condition=condition):
+                selected = Assign("x", Number(2 if condition else 3))
+                unselected = Assign("missing", Number(1))
+                command = If(
+                    Boolean(condition),
+                    selected if condition else unselected,
+                    unselected if condition else selected,
+                )
+                self.assertIsNone(execute_command(command, self.env))
+                self.assertEqual(self.env.lookup("x"), 2 if condition else 3)
+
+    def test_if_and_while_require_boolean_conditions(self) -> None:
+        self.env.declare("x", 0)
+        for value in (0, 1):
+            for command in (
+                If(Number(value), Assign("x", Number(1)), Assign("x", Number(2))),
+                While(Number(value), Assign("x", Number(3))),
+            ):
+                with self.subTest(command=command):
+                    with self.assertRaisesRegex(TypeError, "requires a Boolean"):
+                        execute_command(command, self.env)
+                    self.assertEqual(self.env.lookup("x"), 0)
+
+    def test_while_rechecks_condition_and_executes_body_blocks(self) -> None:
+        self.env.declare("remaining", 3)
+        self.env.declare("runs", 0)
+        command = While(
+            GreaterThan(Variable("remaining"), Number(0)),
+            Block(Sequence(
+                Let("local", "nat", Number(1)),
+                Sequence(
+                    Assign("runs", Add(Variable("runs"), Variable("local"))),
+                    Assign("remaining", Subtract(Variable("remaining"), Number(1))),
+                ),
+            )),
+        )
+        self.assertIsNone(execute_command(command, self.env))
+        self.assertEqual(self.env.lookup("remaining"), 0)
+        self.assertEqual(self.env.lookup("runs"), 3)
+        with self.assertRaises(NameError):
+            self.env.lookup("local")
+
+    def test_while_false_skips_body(self) -> None:
+        self.assertIsNone(execute_command(
+            While(Boolean(False), Assign("missing", Number(1))), self.env
+        ))
+
+    def test_while_validates_condition_on_every_iteration(self) -> None:
+        self.env.declare("flag", True)
+        command = While(Variable("flag"), Assign("flag", Number(0)))
+        with self.assertRaisesRegex(TypeError, "While requires a Boolean"):
+            execute_command(command, self.env)
+        self.assertIs(type(self.env.lookup("flag")), int)
+
+    def test_while_many_iterations_do_not_grow_call_stack(self) -> None:
+        self.env.declare("x", 0)
+        command = While(
+            LessThan(Variable("x"), Number(2000)),
+            Assign("x", Add(Variable("x"), Number(1))),
+        )
+        execute_command(command, self.env)
+        self.assertEqual(self.env.lookup("x"), 2000)
+
+    def test_repeat_evaluates_count_once_before_body(self) -> None:
+        self.env.declare("count", 2)
+        self.env.declare("runs", 0)
+        command = Repeat(
+            Add(Variable("count"), Number(1)),
+            Sequence(
+                Assign("count", Number(0)),
+                Assign("runs", Add(Variable("runs"), Number(1))),
+            ),
+        )
+        self.assertIsNone(execute_command(command, self.env))
+        self.assertEqual(self.env.lookup("runs"), 3)
+        self.assertEqual(self.env.lookup("count"), 0)
+
+    def test_repeat_zero_skips_body(self) -> None:
+        self.assertIsNone(execute_command(
+            Repeat(Number(0), Assign("missing", Number(1))), self.env
+        ))
+
+    def test_repeat_creates_fresh_scope_for_each_iteration(self) -> None:
+        self.env.declare("total", 0)
+        command = Repeat(Number(3), Sequence(
+            Let("local", "nat", Number(7)),
+            Assign("total", Add(Variable("total"), Variable("local"))),
+        ))
+        execute_command(command, self.env)
+        self.assertEqual(self.env.lookup("total"), 21)
+        with self.assertRaises(NameError):
+            self.env.lookup("local")
+        with self.assertRaises(RuntimeError):
+            self.env.pop_scope()
+
+    def test_repeat_shadowing_is_fresh_each_iteration(self) -> None:
+        self.env.declare("x", 1)
+        self.env.declare("total", 0)
+        command = Repeat(Number(3), Sequence(
+            Shadow("x", "nat", Add(Variable("x"), Number(1))),
+            Assign("total", Add(Variable("total"), Variable("x"))),
+        ))
+        execute_command(command, self.env)
+        self.assertEqual(self.env.lookup("total"), 6)
+        self.assertEqual(self.env.lookup("x"), 1)
+
+    def test_repeat_many_iterations_do_not_grow_call_stack(self) -> None:
+        self.env.declare("x", 0)
+        command = Repeat(Number(2000), Assign("x", Add(Variable("x"), Number(1))))
+        execute_command(command, self.env)
+        self.assertEqual(self.env.lookup("x"), 2000)
+
+    def test_repeat_rejects_invalid_counts_without_executing_body(self) -> None:
+        self.env.declare("runs", 0)
+        for count, error in (
+            (Boolean(True), TypeError),
+            (Boolean(False), TypeError),
+            (Number(-1), ValueError),
+            (Number(1.5), TypeError),
+            (Number("3"), TypeError),
+        ):
+            with self.subTest(count=count):
+                command = Repeat(count, Assign("runs", Number(1)))
+                with self.assertRaises(error):
+                    execute_command(command, self.env)
+                self.assertEqual(self.env.lookup("runs"), 0)
+                with self.assertRaises(RuntimeError):
+                    self.env.pop_scope()
+
+    def test_repeat_cleans_up_scope_after_body_error(self) -> None:
+        self.env.declare("x", 1)
+        self.env.declare("runs", 0)
+        command = Repeat(Number(3), Sequence(
+            Shadow("x", "nat", Number(2)),
+            Sequence(
+                Assign("runs", Add(Variable("runs"), Number(1))),
+                Assign("missing", Number(1)),
+            ),
+        ))
+        with self.assertRaises(NameError):
+            execute_command(command, self.env)
+        self.assertEqual(self.env.lookup("x"), 1)
+        self.assertEqual(self.env.lookup("runs"), 1)
+        with self.assertRaises(RuntimeError):
+            self.env.pop_scope()
+
+    def test_return_evaluates_expression_and_preserves_type(self) -> None:
+        self.env.declare("x", 2)
+        self.assertEqual(
+            execute_command(Return(Add(Variable("x"), Number(3))), self.env), 5
+        )
+        for expression, expected in ((Number(0), 0), (Boolean(False), False), (Boolean(True), True)):
+            with self.subTest(expression=expression):
+                result = execute_command(Return(expression), self.env)
+                self.assertEqual(result, expected)
+                self.assertIs(type(result), type(expected))
+
+    def test_return_propagates_through_sequence_including_zero_and_false(self) -> None:
+        for expression, expected in ((Number(0), 0), (Boolean(False), False)):
+            with self.subTest(expression=expression):
+                command = Sequence(
+                    Sequence(Skip(), Return(expression)),
+                    Assign("missing", Number(1)),
+                )
+                result = execute_command(command, self.env)
+                self.assertEqual(result, expected)
+                self.assertIs(type(result), type(expected))
+
+    def test_return_from_nested_blocks_cleans_up_and_preserves_caller_scope(self) -> None:
+        self.env.declare("x", 1)
+        self.env.push_scope()
+        self.env.declare("caller", 7)
+        command = Sequence(
+            Block(Sequence(
+                Shadow("x", "nat", Number(2)),
+                Block(Sequence(
+                    Let("local", "nat", Number(3)),
+                    Return(Add(Variable("x"), Variable("local"))),
+                )),
+            )),
+            Assign("missing", Number(1)),
+        )
+        self.assertEqual(execute_command(command, self.env), 5)
+        self.assertEqual(self.env.lookup("x"), 1)
+        self.assertEqual(self.env.lookup("caller"), 7)
+        with self.assertRaises(NameError):
+            self.env.lookup("local")
+        self.env.pop_scope()
+        with self.assertRaises(RuntimeError):
+            self.env.pop_scope()
+
+    def test_return_propagates_from_either_if_branch(self) -> None:
+        for condition in (True, False):
+            with self.subTest(condition=condition):
+                selected = Return(Boolean(False))
+                unselected = Assign("missing", Number(1))
+                command = Sequence(
+                    If(
+                        Boolean(condition),
+                        selected if condition else unselected,
+                        unselected if condition else selected,
+                    ),
+                    Assign("unreachable", Number(1)),
+                )
+                self.assertIs(execute_command(command, self.env), False)
+
+    def test_return_exits_while_before_rechecking_condition(self) -> None:
+        for expression, expected in ((Number(0), 0), (Boolean(False), False)):
+            with self.subTest(expression=expression):
+                self.env = Environment()
+                self.env.declare("flag", True)
+                command = Sequence(
+                    While(Variable("flag"), Block(Sequence(
+                        Assign("flag", Number(0)),
+                        Return(expression),
+                    ))),
+                    Assign("unreachable", Number(1)),
+                )
+                result = execute_command(command, self.env)
+                self.assertEqual(result, expected)
+                self.assertIs(type(result), type(expected))
+                with self.assertRaises(RuntimeError):
+                    self.env.pop_scope()
+
+    def test_return_exits_repeat_and_cleans_up_all_iteration_scopes(self) -> None:
+        self.env.declare("x", 1)
+        self.env.declare("runs", 0)
+        command = Sequence(
+            Repeat(Number(5), Sequence(
+                Shadow("x", "nat", Number(2)),
+                Block(Sequence(
+                    Assign("runs", Add(Variable("runs"), Number(1))),
+                    Return(Boolean(False)),
+                )),
+            )),
+            Assign("unreachable", Number(1)),
+        )
+        self.assertIs(execute_command(command, self.env), False)
+        self.assertEqual(self.env.lookup("runs"), 1)
+        self.assertEqual(self.env.lookup("x"), 1)
+        with self.assertRaises(RuntimeError):
+            self.env.pop_scope()
+
+    def test_return_propagates_through_nested_loops(self) -> None:
+        command = While(Boolean(True), Repeat(Number(3), Block(Return(Number(0)))))
+        result = execute_command(command, self.env)
+        self.assertEqual(result, 0)
+        self.assertIs(type(result), int)
+        with self.assertRaises(RuntimeError):
+            self.env.pop_scope()
+
+    def test_return_expression_error_also_cleans_up_scopes(self) -> None:
+        command = Repeat(Number(3), Block(Sequence(
+            Let("local", "nat", Number(1)),
+            Return(Variable("missing")),
+        )))
+        with self.assertRaises(NameError):
+            execute_command(command, self.env)
+        with self.assertRaises(NameError):
+            self.env.lookup("local")
+        with self.assertRaises(RuntimeError):
+            self.env.pop_scope()
+
+    def test_unsupported_commands_are_rejected(self) -> None:
+        class UnknownCommand(Command):
+            pass
+
+        for command in (Command(), UnknownCommand(), Number(1), None):
+            with self.subTest(command=command):
+                with self.assertRaisesRegex(TypeError, "Unsupported command"):
+                    execute_command(command, self.env)
 
 
 if __name__ == "__main__":
