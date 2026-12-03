@@ -1,0 +1,8 @@
+# Input: n. The empty product gives 0! = 1.
+let result: Nat = 1;
+let factor: Nat = 1;
+repeat (n) {
+    result := result * factor;
+    factor := factor + 1;
+}
+return result;

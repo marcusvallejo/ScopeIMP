@@ -28,6 +28,9 @@ repeat (rhs) {
 return total;
 ```
 
+The addition, halving, factorial, Fibonacci, and shadowing programs are described
+in [examples/README.md](examples/README.md), with commands and expected results.
+
 ## Run source text from Python
 
 ```python

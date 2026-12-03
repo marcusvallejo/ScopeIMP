@@ -1,0 +1,8 @@
+# Input: n. Count how many pairs can be removed without using division.
+let remaining: Nat = n;
+let result: Nat = 0;
+while (remaining >= 2) {
+    remaining := remaining - 2;
+    result := result + 1;
+}
+return result;

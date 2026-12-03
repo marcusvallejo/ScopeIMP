@@ -1,0 +1,10 @@
+# Input: n. After k iterations, current is F(k) and next is F(k + 1).
+let current: Nat = 0;
+let next: Nat = 1;
+repeat (n) {
+    # This local temporary is declared afresh on each iteration.
+    let following: Nat = current + next;
+    current := next;
+    next := following;
+}
+return current;

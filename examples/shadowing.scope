@@ -1,0 +1,18 @@
+# No inputs. The outer x must remain Nat with value 7.
+let x: Nat = 7;
+{
+    # The initializer reads the enclosing Nat before introducing a Bool x.
+    shadow x: Bool = x == 7;
+    {
+        shadow x: Nat = 99;
+        x := x + 1;
+    }
+    # Leaving the nested block restores the Bool binding, so x is a valid condition.
+    if (x) {
+        skip;
+    } else {
+        return 0;
+    }
+}
+# Leaving the outer block restores the original Nat binding and its value.
+return x;
