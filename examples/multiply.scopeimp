@@ -1,0 +1,7 @@
+# Supply lhs and rhs as named Nat inputs.
+let total: Nat = 0;
+repeat (rhs) {
+    let amount: Nat = lhs;
+    total := total + amount;
+}
+return total;
